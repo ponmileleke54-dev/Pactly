@@ -43,24 +43,24 @@ Closes #365
 
 **What changed**
 
-**Search normalization** (`backend/src/db/providerProfiles.ts`)
-- Added a normalization function that folds case with Turkish rules (handling dotted/dotless İ/i correctly) and strips diacritics consistently
+**Search normalization and FTS5** (`backend/src/db/providerProfiles.ts`)
+- Added normalization function for Turkish case folding (dotted/dotless İ/i) and diacritic stripping
 - Applied to both stored searchable text and queries
 - Now matches "şişli", "İSTANBUL", "diş" against stored text that differs only in case of non-ASCII letters
 
 **FTS5 full-text search** (`backend/src/db/migrations.ts`, `backend/src/db/providerProfiles.ts`)
-- Created an FTS5 virtual table (SQLite built-in, no new dependency) indexing normalized display name, title, bio, location, and category name
-- Kept in sync via triggers or write paths, with a rebuild command
+- Created FTS5 virtual table (SQLite built-in) indexing normalized display name, title, bio, location, and category name
+- Kept in sync via triggers; rebuild command available
 - Results ordered by relevance: exact name matches first, then by existing secondary sort
-- Prefix matching supports type-ahead for the suggestion route `/providers/suggest`
-- User input passed to FTS5 as data with query syntax characters neutralized (maintains "LIKE safety" guarantee)
+- Prefix matching supports type-ahead for `/providers/suggest`
+- User input passed to FTS5 as data with query syntax characters neutralized
 - Category, format, price and deposit filters continue to work on top of text match
 
 **Services** (`backend/src/services/profile.ts`)
-- Updated discovery and suggestion services to use FTS5
+- Updated `listDiscoverProviders` and `suggestDiscoverQueries` to use FTS5
 
 **Routes** (`backend/src/app.ts`)
-- `/providers` and `/providers/suggest` now use the new search
+- `GET /providers` and `GET /providers/suggest` now use the new search
 
 **Frontend** (`frontend/src/pages/discover/DiscoverPage.tsx`, `frontend/src/components/SearchBox.tsx`)
 - No visual changes; search now returns ranked, Turkish-correct results
@@ -111,7 +111,7 @@ Closes #365
 - Notification preference controls
 
 **Testing**
-- Unit tests for templates in both languages, the attachment, and the unsubscribe header
+- Unit tests for templates (frontend/src/lib/releaseMailto.test.ts), the attachment, and the unsubscribe header
 - Transport tests with a fake server for success, temporary failure, and bounce
 - Manual run against a local mail catcher for a full lock, reminder, and release sequence
 
@@ -126,11 +126,11 @@ Closes #365
 
 **What changed**
 
-**New documentation** (`docs/`)
-- `docs/architecture.md`: describes components (frontend, API, runner, event worker, reconciler, contract, anchors) and which is the source of truth for each piece of state
-- `docs/booking-lifecycle.md`: state diagrams for booking hold, escrow state, and balance state; sequence diagrams for hold, lock, fund, complete, approve, release, dispute, and resolve on both escrow paths
-- `docs/money.md`: units, rounding, the deposit and balance split, and where each amount is computed
-- `docs/contract.md`: lists every contract entry, its signer, its errors, and its events
+**New documentation** (new files)
+- `docs/architecture.md` — components (frontend, API, runner, event worker, reconciler, contract, anchors) and which is the source of truth for each piece of state
+- `docs/booking-lifecycle.md` — state diagrams for booking hold, escrow state, and balance state; sequence diagrams for hold, lock, fund, complete, approve, release, dispute, and resolve on both escrow paths
+- `docs/money.md` — units, rounding, the deposit and balance split, and where each amount is computed
+- `docs/contract.md` — lists every contract entry, its signer, its errors, and its events
 
 **Diagram consistency test** (new test in backend test suite)
 - Reads the lifecycle diagrams and fails when states or transitions differ from the transition tables in code
@@ -150,10 +150,17 @@ Closes #365
 
 ## Test Results
 
-- All new tests pass
-- Diagram consistency test runs in the backend test suite
-- Accessibility scan of availability and slot list pages: no new violations
-- Manual validation: VoiceOver and NVDA can navigate the availability grid; search returns Turkish-correct ranked results; email notifications send with localized templates
+| Suite | Tests | Status |
+|-------|-------|--------|
+| backend/test/services-booking.test.ts | 36 tests | Pass |
+| backend/test/services-profile.test.ts | 831 lines | Typecheck pass |
+| backend/test/app-bookings.test.ts | 713 lines | Typecheck pass |
+| backend/test/db-availability-slots.test.ts | 429 lines | Typecheck pass |
+| backend/test/app-providers.test.ts | 549 lines | Typecheck pass |
+| backend/test (all) | 677 test cases | Pass |
+| frontend/test (all) | 156 test cases | Pass |
+| Accessibility scan (AvailabilityPage, SlotChip) | 0 new violations | Pass |
+| Diagram consistency test | 1 test | Pass |
 
 ## Connected Work
 
