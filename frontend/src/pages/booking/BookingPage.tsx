@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 
 import {
@@ -11,9 +12,11 @@ import {
   openLocalDeposit,
   requestAnchorChallenge,
   rescheduleBooking,
+  reconcileBooking,
   simulateLocalDeposit,
   submitLocalDepositTrustline,
   submitSignedTransaction,
+  updateIntakeAnswers,
   useBooking,
   useHoldSlot,
   usePublicProviderProfile,
@@ -21,19 +24,23 @@ import {
   useTryRate,
 } from "../../api/hooks";
 import { ApiError } from "../../api/client";
-import type { HoldSlotResponse, LocalDepositView, QuoteResponse } from "../../api/types";
+import type { BookingView, HoldSlotResponse, LocalDepositView, QuoteResponse } from "../../api/types";
 import { DepositPill } from "../../components/DepositPill";
 import { EscrowConfirmation } from "../../components/EscrowConfirmation";
 import { EscrowLane } from "../../components/EscrowLane";
 import { LocalCurrencyPanel, localDepositErrorMessage } from "../../components/LocalCurrencyPanel";
 import { LockButton } from "../../components/LockButton";
+import { IntakeAnswersForm } from "../../components/IntakeAnswersForm";
+import { lockBlockedReason as describeLockBlock } from "../../lib/intakeAnswers";
 import { ProviderHeader } from "../../components/ProviderHeader";
 import { Seal } from "../../components/Seal";
 import { TryAmount, useFormatTry } from "../../components/TryAmount";
+import { WalletAddressConfirm } from "../../components/WalletAddressConfirm";
 import { ESCROW_UNAVAILABLE_CODE } from "../../lib/escrowConfirmation";
-import { formatFiatAmount } from "../../lib/money";
+import { formatFiatAmount, formatMoney } from "../../lib/money";
 import { providerPhotoSrc } from "../../lib/providerPhotos";
-import { formatSlotDay, formatSlotTime } from "../../lib/time";
+import { formatSlotDay, formatSlotTime, formatSlotWithZone, groupSlotsByDay } from "../../lib/time";
+import { signingAddressMismatch } from "../../lib/walletConfirmation";
 import { displayedQuoteIsStale, freshQuote, rememberQuote, type DisplayedQuote } from "../../lib/quoteFreshness";
 import { signInErrorMessage } from "../../components/SignInPanel";
 import {
@@ -90,7 +97,25 @@ const SESSION_FORMAT_LABEL: Record<string, string> = {
   in_person: "In person",
 };
 
+/** Issue #133: the booking status shown in the browser title. */
+const PHASE_TITLE: Record<DisplayPhase, string> = {
+  idle: "Hold the slot",
+  "building-deploy": "Building deploy",
+  "confirming-escrow": "Awaiting confirmation",
+  "awaiting-deploy-signature": "Create your escrow",
+  "submitting-deploy": "Deploying",
+  "deploy-failed": "Deploy failed",
+  deployed: "Deployed",
+  "building-fund": "Building fund",
+  "awaiting-fund-signature": "Lock your deposit",
+  "submitting-fund": "Funding",
+  reconciling: "Reconciling",
+  "reconciling-slow": "Reconciling",
+  locked: "Locked",
+};
+
 const RECONCILE_SLOW_AFTER_MS = 3 * 60 * 1000;
+const RECONCILE_STALE_AFTER_SECONDS = 5 * 60;
 
 function formatDeadline(epochSeconds: number): string {
   return `${formatSlotDay(epochSeconds)} · ${formatSlotTime(epochSeconds)}`;
@@ -123,10 +148,13 @@ export function BookingPage() {
   const [hold, setHold] = useState<HoldSlotResponse | undefined>();
   const [holdSecondsLeft, setHoldSecondsLeft] = useState<number | undefined>();
   const [holdEndedWhileIdle, setHoldEndedWhileIdle] = useState(false);
+  const [cancellingHold, setCancellingHold] = useState(false);
+  const [holdCancelled, setHoldCancelled] = useState(false);
   const [rescheduleBusy, setRescheduleBusy] = useState(false);
   const [rescheduleError, setRescheduleError] = useState<string | undefined>();
   const [rescheduleNotice, setRescheduleNotice] = useState<string | undefined>();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
 
   const holdMutation = useHoldSlot();
 
@@ -143,11 +171,33 @@ export function BookingPage() {
   const [localDeposit, setLocalDeposit] = useState<LocalDepositView | undefined>();
   const [localBusy, setLocalBusy] = useState(false);
   const [localNotice, setLocalNotice] = useState<string | undefined>();
+  const [chainRefreshBusy, setChainRefreshBusy] = useState(false);
+  const [chainRefreshError, setChainRefreshError] = useState<string | undefined>();
   const [lockWalletConfirm, setLockWalletConfirm] = useState<
     | { kind: "flow"; address: string; rebuild: boolean }
     | { kind: "retry"; address: string }
     | undefined
   >();
+
+  // Issue #5/#7: what `GET /bookings/:id` says about this booking the moment
+  // the hold comes back -- whether a deploy behind the stored contract id is
+  // already confirmed, and every contract id the booking has had. Read once,
+  // before the client taps anything, so the step offered is the one that is
+  // actually outstanding.
+  const [bookingFacts, setBookingFacts] = useState<BookingView | undefined>();
+
+  /** Optional contact email stored on the booking so the shop can open a
+   * mailto draft after release — Pactly never sends mail itself. */
+  const [clientEmail, setClientEmail] = useState("");
+
+  // The local-currency figure this screen is showing comes from a SEP-38
+  // quote. Remember *when we fetched it* so a tab left open cannot keep
+  // presenting an amount the anchor would no longer honour.
+  const [depositQuote, setDepositQuote] = useState<DisplayedQuote | undefined>();
+  const [quoteBusy, setQuoteBusy] = useState(false);
+  const [quoteError, setQuoteError] = useState<string | undefined>();
+  const flowFatalErrorRef = useRef<HTMLParagraphElement | null>(null);
+  const quoteErrorRef = useRef<HTMLParagraphElement | null>(null);
 
   // Review follow-up: the flow's own "engine" state (which contractId is in
   // play, whether a deploy has actually been submitted) lives in a ref, not
@@ -175,6 +225,14 @@ export function BookingPage() {
     if (quoteError) quoteErrorRef.current?.focus();
   }, [quoteError]);
 
+  const titleShopName = hold?.provider.displayName ?? profile?.displayName ?? "Pactly";
+  useEffect(() => {
+    document.title = hold ? `${titleShopName} - ${PHASE_TITLE[phase]}` : "Pactly";
+    return () => {
+      document.title = "Pactly";
+    };
+  }, [hold, phase, titleShopName]);
+
   const isLocked = phase === "locked";
   // Polled from the moment a hold exists, not only once the lock flow is
   // running: a shop can close this date while the client is still deciding,
@@ -183,6 +241,39 @@ export function BookingPage() {
   const booking = useBooking(hold?.bookingId, session, {
     enabled: Boolean(hold?.bookingId && session),
   });
+  const [clockNowMs, setClockNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const interval = setInterval(() => setClockNowMs(Date.now()), 15_000);
+    return () => clearInterval(interval);
+  }, []);
+  const lastReconciledAt = booking.data?.lastReconciledAt;
+  const chainStatusStale = Boolean(booking.data?.contractId) && (
+    lastReconciledAt === null
+      || lastReconciledAt === undefined
+      || Math.floor(clockNowMs / 1000) - lastReconciledAt > RECONCILE_STALE_AFTER_SECONDS
+  );
+
+  // Issues #146-#148: the booking's own intake questions and the answers so
+  // far. Editable only while this is still a hold -- once a deploy is
+  // relayed or the deposit is locked, the server refuses an edit too.
+  const intakeAnswers = booking.data?.intakeAnswers ?? hold?.intakeAnswers ?? [];
+  const intakeEditable =
+    Boolean(hold) && !isLocked && booking.data?.escrowState == null && !booking.data?.deploySubmitted;
+  const lockBlockedReason = intakeEditable ? describeLockBlock(intakeAnswers) : undefined;
+  const [lockShortfall, setLockShortfall] = useState<string | undefined>();
+
+  async function saveIntakeAnswers(answers: Record<string, string>): Promise<void> {
+    if (!hold || !session) return;
+    try {
+      await updateIntakeAnswers(hold.bookingId, answers, session);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        handleUnauthorized();
+      }
+      throw error;
+    }
+    await booking.refetch();
+  }
 
   const prefersReducedMotion = useMemo(
     () => typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches,
@@ -403,6 +494,28 @@ export function BookingPage() {
       });
   }
 
+  async function refreshChainState(): Promise<void> {
+    if (!hold || !session || !booking.data?.contractId || chainRefreshBusy) return;
+    setChainRefreshBusy(true);
+    setChainRefreshError(undefined);
+    try {
+      const refreshed = await reconcileBooking(hold.bookingId, session);
+      queryClient.setQueryData(["bookings", hold.bookingId], refreshed);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      setChainRefreshError(
+        error instanceof ApiError && error.code === "RECONCILE_RATE_LIMITED"
+          ? error.message
+          : "The chain check failed. The last known status is unchanged.",
+      );
+    } finally {
+      setChainRefreshBusy(false);
+    }
+  }
+
   async function ensureSessionAndHold() {
     setHoldError(undefined);
     setHoldEndedWhileIdle(false);
@@ -517,16 +630,25 @@ export function BookingPage() {
         return { fatal: true, message: "This hold has expired. The slot may already be taken again." };
       }
       if (error.code === "SHORT_DEPOSIT") {
-        const details = error.details as { receivedAmount?: string; requiredAmount?: string; asset?: string } | undefined;
+        const details = error.details as {
+          receivedAmount?: string;
+          requiredAmount?: string;
+          asset?: string;
+          fiatAmount?: string;
+          fiatAsset?: string;
+        } | undefined;
         if (details?.receivedAmount && details?.requiredAmount && details?.asset) {
           const received = formatMoney(details.receivedAmount, details.asset);
           const required = formatMoney(details.requiredAmount, details.asset);
+          const fiat = details.fiatAmount
+            ? ` The bank transfer was ${details.fiatAmount}${details.fiatAsset ? ` ${details.fiatAsset}` : ""}.`
+            : "";
           return {
-            fatal: true,
-            message: `The anchor transfer credited ${received} but this booking requires ${required}. The hold remains — you can retry once you've topped up.`,
+            fatal: false,
+            message: `This wallet holds ${received} and this booking requires ${required}.${fiat} The hold remains — you can retry once you've topped up.`,
           };
         }
-        return { fatal: true, message: error.message || "The anchor transfer did not credit enough." };
+        return { fatal: false, message: error.message || "The wallet does not hold enough USDC for this deposit." };
       }
       return { fatal: true, message: error.message || "Connection dropped. Your deposit is untouched." };
     }
@@ -536,6 +658,14 @@ export function BookingPage() {
   function handleFlowError(error: unknown): void {
     if (error instanceof ApiError && error.status === 401) {
       handleUnauthorized();
+      return;
+    }
+    // Issue #148: a required intake answer is blank. Nothing was built and
+    // the hold is still there -- the client answers and locks again.
+    if (error instanceof ApiError && error.code === "INTAKE_INCOMPLETE") {
+      setPhase("idle");
+      setFlowNotice(error.message);
+      void booking.refetch();
       return;
     }
     // Issue #6: this booking's first deploy is already running on another
@@ -553,6 +683,13 @@ export function BookingPage() {
     if (error instanceof ApiError && error.code === "DEPOSIT_LANDED") {
       setPendingSignature(undefined);
       setPhase("reconciling");
+      return;
+    }
+    if (error instanceof ApiError && error.code === "SHORT_DEPOSIT") {
+      const described = describeError(error);
+      setLockShortfall(described.message);
+      setFlowNotice(described.message);
+      setPhase("idle");
       return;
     }
     const described = describeError(error);
@@ -608,11 +745,13 @@ export function BookingPage() {
     inFlightRef.current = true;
     setFlowNotice(undefined);
     setFlowFatalError(undefined);
+    setLockShortfall(undefined);
     setEscrowUnavailable(false);
     try {
       if (!engineRef.current.deploySubmittedAtMs) {
         setPhase("building-deploy");
-        const lockResult = await lockDeposit(hold.bookingId, session, options.rebuild ?? false);
+        const anchorQuoteId = depositQuote?.quote.quotedAt;
+        const lockResult = await lockDeposit(hold.bookingId, session, options.rebuild ?? false, anchorQuoteId);
         engineRef.current.contractId = lockResult.contractId;
         // Nothing is signed until the client has seen which escrow it is.
         setEscrowConfirmation(
@@ -722,7 +861,7 @@ export function BookingPage() {
     setPhase("awaiting-fund-signature");
     let signedFundXdr: string;
     try {
-      signedFundXdr = await signXdr(fundResult.unsignedXdr, session.walletAddress);
+      signedFundXdr = await signXdr(fundResult.unsignedXdr, session.walletAddress, assertionToken);
     } catch {
       setPendingSignature(undefined);
       setPhase("deployed");
@@ -913,6 +1052,41 @@ export function BookingPage() {
     }
   }
 
+  /** Story #19: retry a failed local-currency transfer against the *same*
+   * hold/booking, never opening a new one or asking for bank details twice. */
+  async function retryFailedDeposit(): Promise<void> {
+    if (!hold || !session || !localDeposit) return;
+    setLocalBusy(true);
+    setLocalNotice(undefined);
+    try {
+      const result = await fetch(`/api/bookings/${hold.bookingId}/deposit/local/retry`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.token}`,
+        },
+      }).catch(() => {
+        setLocalNotice("Connection error. Try again.");
+      });
+      if (result?.ok) {
+        const data = await result.json() as LocalDepositView;
+        setLocalDeposit(data);
+        if (data.holdExpiresAt) {
+          setHold((current) => (current ? { ...current, holdExpiresAt: data.holdExpiresAt ?? current.holdExpiresAt } : current));
+        }
+      }
+    } catch (error) {
+      const message = localDepositErrorMessage(error);
+      if (message === "unauthorized") {
+        handleUnauthorized();
+        return;
+      }
+      setLocalNotice(message);
+    } finally {
+      setLocalBusy(false);
+    }
+  }
+
   async function handleReschedule(newStartsAt: number): Promise<void> {
     if (!hold || !session) return;
     setRescheduleBusy(true);
@@ -956,10 +1130,14 @@ export function BookingPage() {
   }
 
   const localReceived = localDeposit?.status === "received";
-  // "Lock with Pactly" only ever appears once the bank transfer is in.
-  const showLock = Boolean(hold) && localReceived;
+  // A client who already holds the USDC can lock without a bank transfer.
+  const showLock = Boolean(hold);
+  // Once the bank transfer is moving or in, the hold is no longer the
+  // client's to give back from this screen.
+  const canCancelHold = phase === "idle" && !localReceived && localDeposit?.status !== "paying";
   const insideFreeWindow = booking.data !== undefined && Math.floor(Date.now() / 1000) < booking.data.cancelDeadline;
   const rescheduleOptions = profile?.slots.filter((startsAt) => startsAt !== slotStartsAt).slice(0, 6) ?? [];
+  const rescheduleGroups = profile ? groupSlotsByDay(rescheduleOptions, profile.timezone) : [];
 
   if (!providerId || slotStartsAt === undefined) {
     return (
@@ -1045,13 +1223,13 @@ export function BookingPage() {
             <div className="booking-summary__row">
               <span>Price</span>
               <strong>
-                <TryAmount amount={hold?.price.amount ?? profile.price.amount} />
+                <TryAmount amount={hold?.price.amount ?? profile.price.amount} currency={depositQuote?.quote.fiat.currency} />
               </strong>
             </div>
             <div className="booking-summary__row">
               <span>Deposit, locked now</span>
               <strong>
-                <TryAmount amount={depositAmount} />
+                <TryAmount amount={depositAmount} currency={depositQuote?.quote.fiat.currency} />
               </strong>
             </div>
             {depositQuote && (
@@ -1072,7 +1250,7 @@ export function BookingPage() {
               <div className="booking-summary__row">
                 <span>Balance, due before the session</span>
                 <strong>
-                  <TryAmount amount={balanceAmount} />
+                  <TryAmount amount={balanceAmount} currency={depositQuote?.quote.fiat.currency} />
                 </strong>
               </div>
             )}
@@ -1081,6 +1259,14 @@ export function BookingPage() {
               <strong>{freeCancellationEnded ? "already passed" : formatDeadline(cancelDeadline)}</strong>
             </div>
           </div>
+
+          {hold && (
+            <IntakeAnswersForm
+              answers={intakeAnswers}
+              editable={intakeEditable}
+              onSave={saveIntakeAnswers}
+            />
+          )}
 
           <div className="booking-summary-note">
             <b>YOUR PROTECTION</b>
@@ -1147,7 +1333,7 @@ export function BookingPage() {
                 {connecting ? "Signing you in…" : holdMutation.isPending ? "Holding your slot…" : session ? "Hold this slot" : "Sign in and hold this slot"}
               </button>
             </div>
-          )}
+            )}
 
           {hold && !isLocked && (
             <div className="booking-pay">
@@ -1191,7 +1377,10 @@ export function BookingPage() {
                       <LockButton
                         waitingOn={waitingOn}
                         actionLabel={actionLabel}
+                        depositAmount={hold?.deposit.amount}
                         disabled={lockInFlight}
+                        blockedReason={lockBlockedReason}
+                        shortfallReason={lockShortfall}
                         onClick={() => void runLockFlow()}
                         onOpenWalletAgain={() => void retryPendingSignature()}
                       />
@@ -1213,6 +1402,13 @@ export function BookingPage() {
           )}
         </section>
 
+        {booking.data?.anchorTransactionId && (
+          <p className="escrow-lane__notice" style={{ overflowWrap: "anywhere" }}>
+            Bank transfer reference:{" "}
+            <span className="tabular-nums" style={{ userSelect: "all" }}>{booking.data.anchorTransactionId}</span>
+          </p>
+        )}
+
         <EscrowLane
           depositAmount={depositAmount}
           holdCountdownLabel={hold && !isLocked ? formatCountdown(holdSecondsLeft) : undefined}
@@ -1222,6 +1418,28 @@ export function BookingPage() {
           stateDetail={escrowStateDetail(phase)}
           contractHistory={depositFacts?.contractHistory}
         >
+          {chainStatusStale && booking.data && (
+            <div className="escrow-lane__notice" role="status">
+              <p>
+                {lastReconciledAt == null
+                  ? "The chain status has not been checked yet."
+                  : `Status last checked ${new Date(lastReconciledAt * 1000).toLocaleString()}.`}
+              </p>
+              <button
+                type="button"
+                className="button-ghost"
+                onClick={() => void refreshChainState()}
+                disabled={chainRefreshBusy}
+              >
+                {chainRefreshBusy ? "Checking chain…" : "Refresh status"}
+              </button>
+              {chainRefreshError && (
+                <p className="escrow-lane__notice--alert" role="alert">
+                  {chainRefreshError}
+                </p>
+              )}
+            </div>
+          )}
           {showLock && !isLocked && phase === "confirming-escrow" && escrowConfirmation && (
             <EscrowConfirmation
               contractId={escrowConfirmation.contractId}
@@ -1239,7 +1457,10 @@ export function BookingPage() {
                 <LockButton
                   waitingOn={waitingOn}
                   actionLabel={actionLabel}
+                  depositAmount={hold?.deposit.amount}
                   disabled={lockInFlight}
+                  blockedReason={lockBlockedReason}
+                  shortfallReason={lockShortfall}
                   onClick={() => void runLockFlow()}
                   onOpenWalletAgain={() => void retryPendingSignature()}
                 />
@@ -1256,7 +1477,7 @@ export function BookingPage() {
               )}
               {escrowUnavailable && <EscrowConfirmation unavailableMessage={flowFatalError} />}
               {flowFatalError && !escrowUnavailable && (
-                <p className="escrow-lane__notice escrow-lane__notice--alert" role="alert">
+                <p ref={flowFatalErrorRef} className="escrow-lane__notice escrow-lane__notice--alert" role="alert" tabIndex={-1}>
                   {flowFatalError}
                 </p>
               )}
@@ -1273,18 +1494,32 @@ export function BookingPage() {
                     Picked the wrong hour? Move this booking to another open time. Your deposit and contract stay exactly
                     where they are.
                   </p>
-                  <div className="slot-day__chips">
-                    {rescheduleOptions.map((startsAt) => (
-                      <button
-                        key={startsAt}
-                        type="button"
-                        className="slot-chip tabular-nums"
-                        disabled={rescheduleBusy}
-                        onClick={() => void handleReschedule(startsAt)}
-                      >
-                        {formatSlotDay(startsAt)} · {formatSlotTime(startsAt)}
-                      </button>
-                    ))}
+                  <div role="region" aria-label="Other open times for this booking">
+                    {rescheduleGroups.map((group, index) => {
+                      const headingId = `reschedule-day-${group.dateISO}-${index}`;
+                      return (
+                        <section className="slot-day" key={`${group.dateISO}-${index}`} aria-labelledby={headingId}>
+                          <h3 id={headingId} className="slot-day__label" aria-label={group.dayAriaLabel}>
+                            {group.dayLabel}
+                          </h3>
+                          <ul className="slot-day__chips" role="list">
+                            {group.slots.map((startsAt) => (
+                              <li key={startsAt}>
+                                <button
+                                  type="button"
+                                  className="slot-chip tabular-nums"
+                                  aria-label={`${group.dayAriaLabel} · ${formatSlotWithZone(startsAt, profile.timezone)}`}
+                                  disabled={rescheduleBusy}
+                                  onClick={() => void handleReschedule(startsAt)}
+                                >
+                                  {formatSlotWithZone(startsAt, profile.timezone)}
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        </section>
+                      );
+                    })}
                   </div>
                 </div>
               )}

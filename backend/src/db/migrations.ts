@@ -12,6 +12,20 @@
 import type { Database } from "better-sqlite3";
 
 const STATEMENTS: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS escrow_contract_deployments (
+    booking_id TEXT NOT NULL,
+    contract_id TEXT NOT NULL,
+    deployed_at INTEGER NOT NULL,
+    PRIMARY KEY (booking_id, contract_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS escrow_events (
+    id TEXT PRIMARY KEY,
+    booking_id TEXT NOT NULL,
+    wallet_address TEXT NOT NULL,
+    type TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_escrow_events_booking_wallet ON escrow_events (booking_id, wallet_address)`,
   `CREATE TABLE IF NOT EXISTS categories (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -252,6 +266,56 @@ const STATEMENTS: readonly string[] = [
     created_at INTEGER NOT NULL,
     UNIQUE (provider_profile_id, client_wallet_address, date)
   )`,
+  // Issue #364: verified notification email addresses and related tables.
+  `CREATE TABLE IF NOT EXISTS email_addresses (
+    id TEXT PRIMARY KEY,
+    wallet_address TEXT NOT NULL,
+    email TEXT NOT NULL,
+    normalized_email TEXT NOT NULL,
+    locale TEXT NOT NULL DEFAULT 'en',
+    confirmation_token TEXT,
+    token_expires_at INTEGER,
+    verified_at INTEGER,
+    created_at INTEGER NOT NULL,
+    last_sent_at INTEGER,
+    disabled_at INTEGER,
+    disabled_reason TEXT,
+    unsubscribe_token TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_email_addresses_wallet ON email_addresses (wallet_address)`,
+  `CREATE INDEX IF NOT EXISTS idx_email_addresses_token ON email_addresses (confirmation_token)`,
+  `CREATE INDEX IF NOT EXISTS idx_email_addresses_unsubscribe ON email_addresses (unsubscribe_token)`,
+  `CREATE TABLE IF NOT EXISTS email_preferences (
+    wallet_address TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    unsubscribed_at INTEGER NOT NULL,
+    PRIMARY KEY (wallet_address, kind)
+  )`,
+  `CREATE TABLE IF NOT EXISTS email_notices (
+    id TEXT PRIMARY KEY,
+    wallet_address TEXT NOT NULL,
+    email TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    message TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    acknowledged_at INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_email_notices_wallet ON email_notices (wallet_address)`,
+  // Issue #363: Turkish-normalised FTS5 index for discovery search.
+  `CREATE VIRTUAL TABLE IF NOT EXISTS provider_search USING fts5(
+    profile_id UNINDEXED,
+    display_name,
+    title,
+    bio,
+    location,
+    category_name,
+    tokenize = 'unicode61 remove_diacritics 2'
+  )`,
+  `CREATE TRIGGER IF NOT EXISTS provider_search_after_delete
+   AFTER DELETE ON provider_profiles
+   BEGIN
+     DELETE FROM provider_search WHERE profile_id = OLD.id;
+   END`,
 ];
 
 /** `true` when `table` already has a column named `column` -- `PRAGMA
@@ -458,6 +522,7 @@ export function runMigrations(sqlite: Database): void {
   // Mark client arrived: the shop marks when a client walks in.
   if (!hasColumn(sqlite, "bookings", "arrived_at")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN arrived_at INTEGER`);
+  }
   // Optional client email for the shop's post-release mailto draft (#47).
   if (!hasColumn(sqlite, "bookings", "client_email")) {
     sqlite.exec(`ALTER TABLE bookings ADD COLUMN client_email TEXT`);
@@ -481,5 +546,36 @@ export function runMigrations(sqlite: Database): void {
   // another slot is offered. Default 0 keeps adjacent slots (existing rows).
   if (!hasColumn(sqlite, "provider_profiles", "buffer_minutes")) {
     sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN buffer_minutes INTEGER NOT NULL DEFAULT 0`);
+  }
+  // Issue #64: the shop's IANA timezone used for displayed slot labels.
+  if (!hasColumn(sqlite, "provider_profiles", "timezone")) {
+    sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN timezone TEXT NOT NULL DEFAULT 'Europe/Istanbul'`);
+  }
+  if (!hasColumn(sqlite, "provider_profiles", "bookings_paused")) {
+    sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN bookings_paused INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!hasColumn(sqlite, "provider_profiles", "verified_session_count")) {
+    sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN verified_session_count INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!hasColumn(sqlite, "provider_profiles", "provider_cancellation_count")) {
+    sqlite.exec(`ALTER TABLE provider_profiles ADD COLUMN provider_cancellation_count INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!hasColumn(sqlite, "bookings", "verified_session_counted_at")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN verified_session_counted_at INTEGER`);
+  }
+  if (!hasColumn(sqlite, "bookings", "provider_cancellation_counted_at")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN provider_cancellation_counted_at INTEGER`);
+  }
+  if (!hasColumn(sqlite, "bookings", "client_reminder_silenced")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN client_reminder_silenced INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!hasColumn(sqlite, "bookings", "note")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN note TEXT`);
+  }
+  if (!hasColumn(sqlite, "bookings", "escrow_reconciled_at")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN escrow_reconciled_at INTEGER`);
+  }
+  if (!hasColumn(sqlite, "bookings", "escrow_reconcile_attempted_at")) {
+    sqlite.exec(`ALTER TABLE bookings ADD COLUMN escrow_reconcile_attempted_at INTEGER`);
   }
 }

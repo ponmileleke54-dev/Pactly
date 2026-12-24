@@ -99,7 +99,10 @@ import {
   listLockedBookingStarts,
   listOfferedSlotsInRange,
 } from "./availability.js";
-import { recordEscrowDisputeResolution } from "../db/escrowDisputeResolutions.js";
+import { getEscrowDisputeResolution, recordEscrowDisputeResolutionSync } from "../db/escrowDisputeResolutions.js";
+import { recordEscrowEventForBothParties } from "../db/escrowEvents.js";
+import { recordContractDeployment, listContractDeployments } from "../db/escrowContractDeployments.js";
+import { insertAdminDecisionAuditSync } from "../db/adminDecisionAudit.js";
 import { escrowDisputeOpenings, bookings } from "../db/schema.js";
 import { getEscrowDisputeOpening, getEscrowDisputeOpeningsForBookings, recordEscrowDisputeOpening } from "../db/escrowDisputeOpenings.js";
 import { getProviderProfileById, getProviderProfileByWallet } from "../db/providerProfiles.js";
@@ -654,6 +657,15 @@ export class DisputeAlreadyResolvedError extends Error {
   constructor(message = "This dispute has already been resolved and cannot be withdrawn.") {
     super(message);
     this.name = "DisputeAlreadyResolvedError";
+  }
+}
+
+async function requireSlotNotInPast(db: Db, booking: BookingRow, now: number): Promise<void> {
+  if (booking.slotId !== null) {
+    const slot = await getSlotById(db, booking.slotId);
+    if (slot && slot.startsAt <= now) {
+      throw new SlotInPastError(slot.startsAt, now);
+    }
   }
 }
 
@@ -2058,6 +2070,8 @@ export interface BookingView {
   /** Issue #35: true when this read triggered showing a reminder (appointment
    * day-before notice). False when already shown or conditions not met. */
   reminderShown: boolean;
+  /** Wallet that opened the open dispute, or null when none is open. */
+  disputeOpenedByWallet: string | null;
 }
 
 /** `GET /bookings/:id`'s own response shape: the booking's amounts (each
@@ -2407,6 +2421,8 @@ export interface BookingListItemBase {
   /** UTC epoch seconds -- when the provider marked the client as arrived,
    * `null` until marked. */
   arrivedAt: number | null;
+  /** UTC epoch seconds when the shop declined this hold, null otherwise. */
+  declinedAt: number | null;
 }
 
 export interface ClientBookingListItem extends BookingListItemBase {
@@ -2472,6 +2488,7 @@ function toBookingListItemBase(
     holdReleasedReason: booking.holdReleaseReason,
     isExpiredHold: isExpiredHoldRow(booking, now),
     arrivedAt: booking.arrivedAt,
+    declinedAt: booking.declinedAt,
   };
 }
 

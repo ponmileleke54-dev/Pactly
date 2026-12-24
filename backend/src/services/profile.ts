@@ -21,7 +21,9 @@ import {
   listApprovedProviderProfiles,
   listApprovedProviderProfilesForDiscover,
   setProviderProfileBookingsPaused,
+  setProviderProfileSuspension,
   updateProviderProfileRules,
+  updateProviderProfileTimezone,
   updateProviderProfileText as persistProviderProfileText,
   type ProviderProfileRow,
 } from "../db/providerProfiles.js";
@@ -33,8 +35,21 @@ import {
 } from "../db/availabilitySlots.js";
 import { getCategoryById, getCategoryBySlug, listCategories, listVisibleCategories, type CategoryRow } from "../db/categories.js";
 import type { Db } from "../db/client.js";
-import { listEarliestOfferedSlotsByProvider, listOfferedSlots } from "./availability.js";
+import {
+  assertBreaksWithinRanges,
+  filterSlotsOutsideBreaks,
+  listEarliestOfferedSlotsByProvider,
+  listOfferedSlots,
+  validateBreaks,
+  workingRangesForSlots,
+  type ProviderBreak,
+} from "./availability.js";
+import { listProviderBreaks, replaceProviderBreaks } from "../db/providerBreaks.js";
+import { listReviewsForProvider, toReviewView, type ReviewView } from "../db/reviews.js";
+import { isValidTimeZone } from "./timezone.js";
+import { type PublicDayHours, buildPublicHours } from "./publicHours.js";
 import { isWithinBookingWindow } from "./bookingWindow.js";
+import { matchesSearchPrefix, normalizeSearchText } from "../lib/searchText.js";
 
 /** Pactly's only supported asset for now (matches `services/booking.ts`'s
  * own `DEPOSIT_ASSET_SYMBOL`). Every amount this module returns is shaped
@@ -379,6 +394,9 @@ export interface ProviderProfileView {
    * view (`GET /me/provider`), omitted from the public profile, which only
    * ever sees the effect of them (those slots are simply not offered). */
   breaks?: ProviderBreak[];
+  isSuspended?: boolean;
+  suspensionReason?: string | null;
+  reviews: ReviewView[];
 }
 
 /** The one place a `ProviderProfileRow` becomes an HTTP response -- shared
@@ -387,9 +405,8 @@ export interface ProviderProfileView {
 export function buildProviderProfileView(
   profile: ProviderProfileRow,
   category: CategoryRow,
-  slots: AvailabilitySlotRow[],
-  reviews: ReviewView[] = [],
   slots: Array<Pick<AvailabilitySlotRow, "startsAt"> | number>,
+  reviews: ReviewView[] = [],
 ): ProviderProfileView {
   let languages: string[] = [];
   try {
@@ -422,6 +439,11 @@ export function buildProviderProfileView(
     verifiedSessionCount: profile.verifiedSessionCount,
     providerCancellationCount: profile.providerCancellationCount,
     isApproved: profile.isApproved,
+    bookingsPaused: profile.bookingsPaused,
+    timezone: profile.timezone,
+    isSuspended: profile.suspendedAt !== null,
+    suspensionReason: profile.suspensionReason ?? null,
+    reviews,
     slots: slots.map((slot) => (typeof slot === "number" ? slot : slot.startsAt)),
   };
 }
@@ -479,7 +501,8 @@ export async function getPublicProviderProfile(
   visibleStarts = visibleStarts.filter((startsAt) =>
     isWithinBookingWindow(startsAt, now, profile.maxBookingDaysAhead),
   );
-  return buildProviderProfileView(profile, category, visibleStarts);
+  const reportRows = await listReviewsForProvider(db, profile.id);
+  return buildProviderProfileView(profile, category, visibleStarts, reportRows.map(toReviewView));
 }
 
 /** `GET /me/provider`: the caller's own profile, including while
@@ -496,7 +519,8 @@ export async function getOwnProviderProfile(
   }
   const category = await loadCategoryOrThrow(db, profile.categoryId, () => new NotAProviderError());
   const slots = await listFutureSlots(db, profile.id, { now });
-  return { ...buildProviderProfileView(profile, category, slots), breaks: await listProviderBreaks(db, profile.id) };
+  const reviewRows = await listReviewsForProvider(db, profile.id);
+  return { ...buildProviderProfileView(profile, category, slots, reviewRows.map(toReviewView)), breaks: await listProviderBreaks(db, profile.id) };
 }
 
 /** `PUT /me/provider/rules`: validates, saves, and returns the updated own
@@ -978,6 +1002,12 @@ export async function listDiscoverProviders(
     );
   }
 
+  const weeklyPatternSlots = await listWeeklyPatternSlotsByProvider(
+    db,
+    profiles.map((profile) => profile.id),
+    now,
+  );
+
   const cards = profiles.map((profile) => {
     const category = categoryById.get(profile.categoryId);
     if (!category) {
@@ -989,27 +1019,32 @@ export async function listDiscoverProviders(
       profile,
       category,
       earliestSlotsByProvider.get(profile.id) ?? [],
-      weeklyPatternSlotsByProvider.get(profile.id) ?? [],
+      weeklyPatternSlots.get(profile.id) ?? [],
     );
   });
 
-  cards.sort((a, b) => {
-    const aSlot = a.earliestSlots[0];
-    const bSlot = b.earliestSlots[0];
-    if (aSlot === undefined && bSlot === undefined) {
+  // A text search keeps the database's relevance order (exact name first,
+  // then prefix names/titles, then FTS bm25 order) rather than resorting by
+  // soonest slot. Non-search discovery keeps soonest-open-slot ordering.
+  if (!filters.query) {
+    cards.sort((a, b) => {
+      const aSlot = a.earliestSlots[0];
+      const bSlot = b.earliestSlots[0];
+      if (aSlot === undefined && bSlot === undefined) {
+        return a.displayName.localeCompare(b.displayName);
+      }
+      if (aSlot === undefined) {
+        return 1;
+      }
+      if (bSlot === undefined) {
+        return -1;
+      }
+      if (aSlot !== bSlot) {
+        return aSlot - bSlot;
+      }
       return a.displayName.localeCompare(b.displayName);
-    }
-    if (aSlot === undefined) {
-      return 1;
-    }
-    if (bSlot === undefined) {
-      return -1;
-    }
-    if (aSlot !== bSlot) {
-      return aSlot - bSlot;
-    }
-    return a.displayName.localeCompare(b.displayName);
-  });
+    });
+  }
 
   return cards;
 }
@@ -1041,7 +1076,7 @@ export async function suggestProvidersForEmptySearch(
     return undefined;
   }
 
-  const query = filters.query?.trim().toLowerCase();
+  const query = filters.query ? normalizeSearchText(filters.query) : undefined;
   const selected = categorySlug ? categories.find((category) => category.slug === categorySlug) : undefined;
   const named = query
     ? populated.find((category) => category.name.toLowerCase().includes(query))
@@ -1131,8 +1166,6 @@ export async function suggestDiscoverQueries(db: Db, rawQuery: string): Promise<
   if (query.length < MIN_SUGGESTION_QUERY_LENGTH) {
     return [];
   }
-  const needle = query.toLowerCase();
-
   const [allCategories, categoryCounts, approvedProfiles] = await Promise.all([
     listCategories(db),
     countApprovedProvidersByCategory(db),
@@ -1140,7 +1173,7 @@ export async function suggestDiscoverQueries(db: Db, rawQuery: string): Promise<
   ]);
 
   const categorySuggestions: DiscoverSuggestion[] = allCategories
-    .filter((category) => category.name.toLowerCase().includes(needle))
+    .filter((category) => matchesSearchPrefix(category.name, query))
     .map((category) => ({
       kind: "category",
       label: category.name,
@@ -1153,10 +1186,10 @@ export async function suggestDiscoverQueries(db: Db, rawQuery: string): Promise<
   const titles = new Set<string>();
   const names = new Set<string>();
   for (const profile of approvedProfiles) {
-    if (profile.title.toLowerCase().includes(needle)) {
+    if (matchesSearchPrefix(profile.title, query)) {
       titles.add(profile.title);
     }
-    if (profile.displayName.toLowerCase().includes(needle)) {
+    if (matchesSearchPrefix(profile.displayName, query)) {
       names.add(profile.displayName);
     }
   }

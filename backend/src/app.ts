@@ -53,6 +53,23 @@ import { AccountFundingError, InvalidXdrError, NoCustodialAccountError } from ".
 import { ensureAccountReady, ensureAccountReadyInBackground, type EnsureAccountReadyDeps } from "./custodial/funding.js";
 import { signXdrForWallet } from "./custodial/keys.js";
 import { getUserByWalletAddress } from "./db/users.js";
+import { createEmailTransport, type EmailTransport } from "./services/emailTransport.js";
+import {
+  acknowledgeEmailNotice,
+  confirmEmailAddress,
+  EmailRateLimitError,
+  EmailTokenError,
+  EmailWebhookPayloadError,
+  handleEmailWebhook,
+  InvalidEmailAddressError,
+  listEmailNotices,
+  notifyBooking,
+  requestEmailVerification,
+  unsubscribeEmail,
+} from "./services/emailNotifications.js";
+import { getProviderProfileById } from "./db/providerProfiles.js";
+import { getSlotById } from "./db/availabilitySlots.js";
+import { listAdminDecisionAudit } from "./db/adminDecisionAudit.js";
 import { getCategoryById, getCategoryBySlug, insertCategory, updateCategoryVisibility } from "./db/categories.js";
 import { RateUnavailableError, getTryRate } from "./services/rate.js";
 import type { Db } from "./db/client.js";
@@ -76,6 +93,10 @@ import {
   updateProviderRules,
   updateProviderTimezone,
   type DiscoverFilters,
+  suspendProviderProfile,
+  unsuspendProviderProfile,
+  InvalidSuspensionReasonError,
+  suggestProvidersForEmptySearch,
 } from "./services/profile.js";
 import {
   AlreadyAProviderError,
@@ -89,6 +110,7 @@ import {
   getOwnProviderApplication,
   listPendingApplications,
   updateOwnProviderApplication,
+  previewApplicationDeposit,
 } from "./services/providerApplications.js";
 import {
   BookingActionPendingError,
@@ -128,6 +150,7 @@ import {
   resolveSubmitRole,
   submitBalancePayment,
   submitSignedTransaction,
+  DepositAlreadyLandedError,
   type BuildBalancePaymentDeps,
 } from "./services/booking.js";
 import {
@@ -163,6 +186,7 @@ import {
   AnchorUnavailableError,
   QuoteMismatchError,
   QuoteStaleError,
+  UsdcTrustlineMissingError,
 } from "./anchor/errors.js";
 import { fetchIndicativePrice, type Sep38FetchLike } from "./anchor/sep38.js";
 import {
@@ -208,6 +232,7 @@ import {
   isShopSaved,
   getSavedShopsForClient,
 } from "./services/savedShops.js";
+import {
   InvalidReportReasonError,
   ReportRateLimitError,
   ShopNotFoundError,
@@ -355,6 +380,8 @@ export interface CreateAppOptions {
    * SEP-6/12/38, Horizon balance, payment build/submit) -- a test never
    * reaches the live anchor or RPC. */
   cashOutDeps?: CashOutDeps;
+  /** Issue #364: overrides the email transport (tests inject LogEmailTransport). */
+  emailTransport?: EmailTransport;
   /** Passkey pivot: overrides the ceremony clock (`now`) so a test can
    * expire a challenge without waiting. */
   passkeyDeps?: PasskeyDeps;
@@ -379,6 +406,8 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   const escrowAdapter = options.escrowAdapter ?? defaultEscrowAdapter;
   const buildBalancePaymentDeps = options.buildBalancePaymentDeps ?? {};
   const submitBalancePaymentDeps = options.submitBalancePaymentDeps ?? {};
+  const cashOutDeps = options.cashOutDeps ?? {};
+  const emailTransport: EmailTransport = options.emailTransport ?? createEmailTransport();
   const quoteFetchImpl = options.quoteFetchImpl;
   const passkeyDeps = options.passkeyDeps ?? {};
   const accountReadyDeps = options.accountReadyDeps ?? {};
@@ -767,7 +796,6 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
   app.get("/providers", async (c) => {
     const category = c.req.query("category");
     const filters = parseDiscoverFilters(c);
-    filters.bookableOnly = true;
     const providers = await listDiscoverProviders(db, category, filters);
     // Issue #30: a search that matches nothing names the query already (the
     // frontend echoes it) and points at the nearest category that does have
@@ -1206,6 +1234,7 @@ export function createApp(db: Db, options: CreateAppOptions = {}): App {
     }
     try {
       const view = await rescheduleLockedBooking(db, bookingId, c.get("walletAddress"), slotStartsAt);
+      await notifyBooking(db, emailTransport, "booking-rescheduled", bookingId);
       return c.json(view);
     } catch (error) {
       if (error instanceof BookingNotFoundError) {
@@ -1958,6 +1987,7 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
     try {
       await declineHold(db, bookingId, c.get("walletAddress"));
+      await notifyBooking(db, emailTransport, "booking-cancelled", bookingId);
       return c.json({ ok: true });
     } catch (error) {
       if (error instanceof BookingNotFoundError) {
@@ -2384,12 +2414,12 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       }
       if (error instanceof BookingEscrowStateError) {
         return c.json({ code: "BOOKING_STATE", message: error.message }, 409);
-  // ---------------------------------------------------------------------
-  // Saved shops: a client's personal list of shops they want to book again.
-  // ---------------------------------------------------------------------
+      }
+      throw error;
+    }
+  });
 
-  /** A signed-in client saves an approved shop. Idempotent. */
-  app.post("/providers/:id/save", requirePactlyAuth, async (c) => {
+  // ---------------------------------------------------------------------
   // Story 5.8: admin category management. Any admin wallet may create a
   // category or hide/show an existing one.
   // ---------------------------------------------------------------------
@@ -2398,17 +2428,17 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     const body = await c.req.json().catch(() => undefined);
     const name = typeof body?.name === "string" ? body.name.trim() : "";
     const slug = typeof body?.slug === "string" ? body.slug.trim() : "";
-    
+
     if (!name || !slug) {
       return c.json({ code: "invalid_request", message: "name and slug are required." }, 400);
     }
-    
+
     // Check if slug already exists
     const existing = await getCategoryBySlug(db, slug);
     if (existing) {
       return c.json({ code: "DUPLICATE_SLUG", message: "A category with this slug already exists." }, 409);
     }
-    
+
     const { randomUUID } = await import("node:crypto");
     const id = randomUUID();
     await insertCategory(db, { id, name, slug });
@@ -2421,18 +2451,18 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     if (!id) {
       return c.json({ code: "invalid_request", message: "category id is required." }, 400);
     }
-    
+
     const body = await c.req.json().catch(() => undefined);
     const visible = body?.visible;
     if (typeof visible !== "boolean") {
       return c.json({ code: "invalid_request", message: "visible must be a boolean." }, 400);
     }
-    
+
     const category = await getCategoryById(db, id);
     if (!category) {
       return c.json({ code: "CATEGORY_NOT_FOUND", message: "No category was found with that id." }, 404);
     }
-    
+
     await updateCategoryVisibility(db, id, visible);
     const updated = await getCategoryById(db, id);
     return c.json({ category: updated });
@@ -2449,20 +2479,9 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     if (!providerProfileId) {
       return c.json({ code: "invalid_request", message: "provider id is required." }, 400);
     }
-
-    try {
-      const now = Math.floor(Date.now() / 1000);
-      const result = await saveShop(db, c.get("walletAddress"), providerProfileId, now);
-      return c.json(result, 201);
-    } catch (error) {
-      if (error instanceof SavedShopNotFoundError) {
-        return c.json({ code: "SHOP_NOT_FOUND", message: error.message }, 404);
-      }
-      if (error instanceof ShopNotApprovedError) {
-        return c.json({ code: "SHOP_NOT_APPROVED", message: error.message }, 409);
     const body = await c.req.json().catch(() => undefined);
     const reason = typeof body?.reason === "string" ? body.reason : "";
-    
+
     try {
       const now = Math.floor(Date.now() / 1000);
       const result = await submitShopReport(
@@ -2484,6 +2503,32 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
       }
       if (error instanceof ReportRateLimitError) {
         return c.json({ code: "RATE_LIMIT", message: error.message }, 429);
+      }
+      throw error;
+    }
+  });
+
+  // ---------------------------------------------------------------------
+  // Saved shops: a client's personal list of shops they want to book again.
+  // ---------------------------------------------------------------------
+
+  /** A signed-in client saves an approved shop. Idempotent. */
+  app.post("/providers/:id/save", requirePactlyAuth, async (c) => {
+    const providerProfileId = c.req.param("id");
+    if (!providerProfileId) {
+      return c.json({ code: "invalid_request", message: "provider id is required." }, 400);
+    }
+
+    try {
+      const now = Math.floor(Date.now() / 1000);
+      const result = await saveShop(db, c.get("walletAddress"), providerProfileId, now);
+      return c.json(result, 201);
+    } catch (error) {
+      if (error instanceof SavedShopNotFoundError) {
+        return c.json({ code: "SHOP_NOT_FOUND", message: error.message }, 404);
+      }
+      if (error instanceof ShopNotApprovedError) {
+        return c.json({ code: "SHOP_NOT_APPROVED", message: error.message }, 409);
       }
       throw error;
     }
@@ -2515,6 +2560,8 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
   app.get("/me/saved-shops", requirePactlyAuth, async (c) => {
     const shops = await getSavedShopsForClient(db, c.get("walletAddress"));
     return c.json({ shops });
+  });
+
   /** Admins list all shop reports, newest first. */
   app.get("/admin/shop-reports", requirePactlyAuth, requireAdmin, async (c) => {
     const reports = await getShopReportsForAdmin(db);
@@ -2567,6 +2614,120 @@ app.get("/bookings/:id/ics", requirePactlyAuth, async (c) => {
     }
     await setBookingNote(db, bookingId, note ?? "");
     return c.json({ success: true });
+  });
+
+  // ---------------------------------------------------------------------
+  // Issue #364: verified email addresses, unsubscribe links and the
+  // bounce/complaint webhook.
+  // ---------------------------------------------------------------------
+  app.post("/me/email/verification", requirePactlyAuth, async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    const email = typeof body?.email === "string" ? body.email : "";
+    const locale = typeof body?.locale === "string" ? body.locale : undefined;
+    try {
+      const result = await requestEmailVerification(db, emailTransport, {
+        walletAddress: c.get("walletAddress"),
+        email,
+        locale,
+      });
+      return c.json({ ok: true, expiresAt: result.expiresAt }, 202);
+    } catch (error) {
+      if (error instanceof InvalidEmailAddressError) {
+        return c.json({ code: "INVALID_EMAIL", message: error.message }, 400);
+      }
+      if (error instanceof EmailRateLimitError) {
+        return c.json({ code: "EMAIL_RATE_LIMITED", message: error.message }, 429);
+      }
+      throw error;
+    }
+  });
+
+  app.post("/email/verify", async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    const token = typeof body?.token === "string" ? body.token : c.req.query("token") ?? "";
+    try {
+      const result = await confirmEmailAddress(db, token);
+      return c.json({ ok: true, email: result.email });
+    } catch (error) {
+      if (error instanceof EmailTokenError) {
+        return c.json({ code: "EMAIL_TOKEN_INVALID", message: error.message }, 400);
+      }
+      throw error;
+    }
+  });
+
+  app.get("/email/verify", async (c) => {
+    try {
+      const result = await confirmEmailAddress(db, c.req.query("token") ?? "");
+      return c.json({ ok: true, email: result.email });
+    } catch (error) {
+      if (error instanceof EmailTokenError) {
+        return c.json({ code: "EMAIL_TOKEN_INVALID", message: error.message }, 400);
+      }
+      throw error;
+    }
+  });
+
+  app.post("/email/unsubscribe", async (c) => {
+    const body = await c.req.json().catch(() => undefined);
+    const token = typeof body?.token === "string" ? body.token : c.req.query("token") ?? "";
+    const kind = typeof body?.kind === "string" ? body.kind : c.req.query("kind") ?? undefined;
+    try {
+      const result = await unsubscribeEmail(db, token, kind);
+      return c.json({ ok: true, email: result.email, kind: result.kind });
+    } catch (error) {
+      if (error instanceof EmailTokenError) {
+        return c.json({ code: "EMAIL_TOKEN_INVALID", message: error.message }, 400);
+      }
+      throw error;
+    }
+  });
+
+  app.get("/email/unsubscribe", async (c) => {
+    try {
+      const result = await unsubscribeEmail(db, c.req.query("token") ?? "", c.req.query("kind") ?? undefined);
+      return c.json({ ok: true, email: result.email, kind: result.kind });
+    } catch (error) {
+      if (error instanceof EmailTokenError) {
+        return c.json({ code: "EMAIL_TOKEN_INVALID", message: error.message }, 400);
+      }
+      throw error;
+    }
+  });
+
+  const emailWebhookHandler = async (c: Context<{ Variables: Variables }>) => {
+    if (config.emailWebhookSecret) {
+      const supplied = c.req.header("x-pactly-webhook-secret") ?? "";
+      if (supplied !== config.emailWebhookSecret) {
+        return c.json({ code: "UNAUTHORIZED_WEBHOOK", message: "Invalid webhook secret." }, 401);
+      }
+    }
+    const payload = await c.req.json().catch(() => undefined);
+    try {
+      const result = await handleEmailWebhook(db, payload);
+      return c.json({ ok: true, affected: result.affected });
+    } catch (error) {
+      if (error instanceof EmailWebhookPayloadError) {
+        return c.json({ code: "INVALID_WEBHOOK", message: error.message }, 400);
+      }
+      throw error;
+    }
+  };
+  app.post("/webhooks/email", emailWebhookHandler);
+  app.post("/webhooks/email/bounce", emailWebhookHandler);
+  app.post("/webhooks/email/complaint", emailWebhookHandler);
+
+  app.get("/me/email/notices", requirePactlyAuth, async (c) => {
+    const notices = await listEmailNotices(db, c.get("walletAddress"));
+    return c.json({ notices });
+  });
+
+  app.post("/me/email/notices/:id/ack", requirePactlyAuth, async (c) => {
+    const id = c.req.param("id");
+    if (!id) return c.json({ code: "invalid_request", message: "notice id is required." }, 400);
+    const ok = await acknowledgeEmailNotice(db, c.get("walletAddress"), id);
+    if (!ok) return c.json({ code: "NOTICE_NOT_FOUND", message: "No such notice." }, 404);
+    return c.json({ ok: true });
   });
 
   return app;

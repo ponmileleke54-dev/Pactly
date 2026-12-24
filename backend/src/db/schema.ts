@@ -14,7 +14,7 @@
  * `migrations.ts` is this schema's hand-written DDL (no drizzle-kit in this
  * workspace); a column added here must be added there too.
  */
-import { sqliteTable, text, integer, primaryKey, unique } from "drizzle-orm/sqlite-core";
+import { sqliteTable, text, integer, primaryKey, unique, index } from "drizzle-orm/sqlite-core";
 
 /** Initial set: therapy and wellbeing, education and lessons, consulting,
  * fitness and beauty (PRD Data Model Additions). Story 5.8: admin can hide
@@ -100,6 +100,10 @@ export const providerProfiles = sqliteTable("provider_profiles", {
    * offered (0-120). Does not change weekly hours or move existing locks. */
   bufferMinutes: integer("buffer_minutes").notNull().default(0),
   isApproved: integer("is_approved", { mode: "boolean" }).notNull().default(false),
+  /** Admin suspension timestamp, null when not suspended. */
+  suspendedAt: integer("suspended_at"),
+  /** Latest admin suspension reason, null when not suspended. */
+  suspensionReason: text("suspension_reason"),
   /** Issue #62: the shop's own pause on *new* bookings. Independent of
    * `isApproved` -- an admin suspension still hides the shop entirely, and
    * this pause never clears one. While `true`, discovery advertises the
@@ -173,7 +177,7 @@ export const providerClosedDates = sqliteTable(
  * until the event worker processes the booking's first event -- the row is
  * written before the chain call (AD-13's hold), so it exists before any
  * event about it can arrive. */
-export const ESCROW_STATES = ["locked", "released", "refunded"] as const;
+export const ESCROW_STATES = ["locked", "disputed", "released", "refunded"] as const;
 export type EscrowState = (typeof ESCROW_STATES)[number];
 
 export const BALANCE_STATES = ["unpaid", "paid_platform", "paid_cash"] as const;
@@ -756,7 +760,7 @@ export const providerBreaks = sqliteTable(
   (table) => [unique().on(table.providerProfileId, table.weekday, table.startMinute)],
 );
 
-export const WEBAUTHN_CHALLENGE_KINDS = ["register", "login"] as const;
+export const WEBAUTHN_CHALLENGE_KINDS = ["register", "login", "assert"] as const;
 export type WebauthnChallengeKind = (typeof WEBAUTHN_CHALLENGE_KINDS)[number];
 
 /** A pending passkey ceremony's challenge: issued by the `/options` step,
@@ -842,6 +846,8 @@ export const savedShops = sqliteTable(
   },
   (table) => [unique().on(table.clientWalletAddress, table.providerProfileId)],
 );
+
+/**
  * Shop reports: a signed-in client can report a shop listing to admins.
  * One report per client per shop per day. Does not change the shop's status.
  */
@@ -881,3 +887,70 @@ export const waitlistEntries = sqliteTable(
 );
 
 export type WaitlistEntryRow = typeof waitlistEntries.$inferSelect;
+
+export const escrowContractDeployments = sqliteTable(
+  "escrow_contract_deployments",
+  {
+    bookingId: text("booking_id").notNull(),
+    contractId: text("contract_id").notNull(),
+    deployedAt: integer("deployed_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.bookingId, table.contractId] })],
+);
+
+export type EscrowContractDeploymentRow = typeof escrowContractDeployments.$inferSelect;
+
+export const escrowEvents = sqliteTable("escrow_events", {
+  id: text("id").primaryKey(),
+  bookingId: text("booking_id")
+    .notNull()
+    .references(() => bookings.id),
+  walletAddress: text("wallet_address").notNull(),
+  type: text("type", { enum: ["lock", "release", "dispute", "resolve", "deposit-received"] }).notNull(),
+  createdAt: integer("created_at").notNull(),
+}, (table) => [
+  index("idx_escrow_events_booking_wallet").on(table.bookingId, table.walletAddress),
+]);
+
+// ---------------------------------------------------------------------------
+// Issue #364: verified notification email addresses, per-kind unsubscribe
+// preferences and bounce/complaint in-app notices.
+// ---------------------------------------------------------------------------
+
+export const emailAddresses = sqliteTable("email_addresses", {
+  id: text("id").primaryKey(),
+  walletAddress: text("wallet_address").notNull(),
+  email: text("email").notNull(),
+  normalizedEmail: text("normalized_email").notNull(),
+  locale: text("locale").notNull().default("en"),
+  confirmationToken: text("confirmation_token"),
+  tokenExpiresAt: integer("token_expires_at"),
+  verifiedAt: integer("verified_at"),
+  createdAt: integer("created_at").notNull(),
+  lastSentAt: integer("last_sent_at"),
+  disabledAt: integer("disabled_at"),
+  disabledReason: text("disabled_reason"),
+  unsubscribeToken: text("unsubscribe_token").notNull(),
+});
+export type EmailAddressRow = typeof emailAddresses.$inferSelect;
+
+export const emailPreferences = sqliteTable(
+  "email_preferences",
+  {
+    walletAddress: text("wallet_address").notNull(),
+    kind: text("kind").notNull(),
+    unsubscribedAt: integer("unsubscribed_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.walletAddress, table.kind] })],
+);
+
+export const emailNotices = sqliteTable("email_notices", {
+  id: text("id").primaryKey(),
+  walletAddress: text("wallet_address").notNull(),
+  email: text("email").notNull(),
+  kind: text("kind").notNull(),
+  message: text("message").notNull(),
+  createdAt: integer("created_at").notNull(),
+  acknowledgedAt: integer("acknowledged_at"),
+});
+export type EmailNoticeRow = typeof emailNotices.$inferSelect;

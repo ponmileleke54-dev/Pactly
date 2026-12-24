@@ -412,3 +412,11 @@ As required by the hackathon, planning and delivery were run with BMAD Method sk
 | bmad-build | `.claude/skills/bmad-build/SKILL.md` |
 | bmad-correct-course | `.claude/skills/bmad-correct-course/SKILL.md` |
 | bmad-retrospective | `.claude/skills/bmad-retrospective/SKILL.md` |
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Booking lifecycle](docs/booking-lifecycle.md)
+- [Money and amounts](docs/money.md)
+- [Escrow contract boundary](docs/contract.md)
+- [Project summary](docs/PROJECT-SUMMARY.md)

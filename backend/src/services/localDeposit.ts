@@ -30,6 +30,7 @@ import {
   type IndicativePrice,
 } from "../anchor/sep38.js";
 import { resolveUsdcAsset } from "../anchor/usdc.js";
+import { accountHasUsdcTrustline } from "../anchor/trustline.js";
 import {
   extendHoldExpiresAt,
   setAnchorDeposit,
@@ -135,6 +136,10 @@ function toConfiguredDecimalPlaces(decimal: string, decimals: number): string {
     ? `.${(minor % divisor).toString().padStart(decimals, "0")}`
     : "";
   return `${whole}${fraction}`;
+}
+
+function toTwoDecimalPlaces(decimal: string): string {
+  return toConfiguredDecimalPlaces(decimal, 2);
 }
 
 function defaultHorizonUrl(): string {

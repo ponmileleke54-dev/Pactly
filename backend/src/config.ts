@@ -79,6 +79,15 @@ function optional(name: string, fallback: string): string {
 }
 
 /** {@link optional}, split on commas like {@link list}. */
+function optionalPositiveInt(name: string, fallback: number): number {
+  const raw = optional(name, String(fallback));
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 1) {
+    throw new ConfigError(`Environment variable ${name} must be a positive integer, got "${raw}"`);
+  }
+  return value;
+}
+
 function optionalList(name: string, fallback: string): string[] {
   return optional(name, fallback)
     .split(",")
@@ -140,6 +149,12 @@ export interface Config {
    * admin. Signing itself is out of this story's scope; only the address
    * is needed to build unsigned XDR naming Pactly correctly. */
   trustlessWorkPlatformAddress: string;
+  trustlessWorkTimeoutMs: number;
+  trustlessWorkReadRetries: number;
+  trustlessWorkBreakerThreshold: number;
+  trustlessWorkBreakerOpenMs: number;
+  trustlessWorkReconcileMinIntervalMs: number;
+  trustlessWorkListMaxPages: number;
   /** Absolute path; a relative DATABASE_PATH is resolved against backend/. */
   databasePath: string;
   /** Passkey pivot: the key material every custodial account secret is
@@ -161,6 +176,13 @@ export interface Config {
   /** OpenZeppelin Channels relayer (Passkey Kit). Empty = fee-bump locally. */
   passkeyRelayerBaseUrl: string;
   passkeyRelayerApiKey: string;
+  /** Issue #364: email delivery transport ("log" default, "http" forwards to
+   * EMAIL_WEBHOOK_URL). */
+  emailTransport: string;
+  emailFrom: string;
+  emailPublicBaseUrl: string;
+  emailWebhookUrl: string;
+  emailWebhookSecret: string;
 }
 
 function loadConfig(): Config {
@@ -177,6 +199,12 @@ function loadConfig(): Config {
     trustlessWorkApiKey: declared("TRUSTLESS_WORK_API_KEY"),
     trustlessWorkPlatformId: declared("TRUSTLESS_WORK_PLATFORM_ID"),
     trustlessWorkPlatformAddress: declared("TRUSTLESS_WORK_PLATFORM_ADDRESS"),
+    trustlessWorkTimeoutMs: optionalPositiveInt("TRUSTLESS_WORK_TIMEOUT_MS", 10_000),
+    trustlessWorkReadRetries: optionalPositiveInt("TRUSTLESS_WORK_READ_RETRIES", 2),
+    trustlessWorkBreakerThreshold: optionalPositiveInt("TRUSTLESS_WORK_BREAKER_THRESHOLD", 5),
+    trustlessWorkBreakerOpenMs: optionalPositiveInt("TRUSTLESS_WORK_BREAKER_OPEN_MS", 30_000),
+    trustlessWorkReconcileMinIntervalMs: optionalPositiveInt("TRUSTLESS_WORK_RECONCILE_MIN_INTERVAL_MS", 15_000),
+    trustlessWorkListMaxPages: optionalPositiveInt("TRUSTLESS_WORK_LIST_MAX_PAGES", 10),
     databasePath: databasePath("DATABASE_PATH"),
     custodialEncryptionKey: optional("PACTLY_CUSTODIAL_ENCRYPTION_KEY", ""),
     friendbotUrl: optional("FRIENDBOT_URL", "https://friendbot.stellar.org"),
@@ -184,6 +212,11 @@ function loadConfig(): Config {
     passkeyRpOrigins: optionalList("PACTLY_RP_ORIGIN", "http://localhost:5173"),
     passkeyRelayerBaseUrl: optional("PASSKEY_RELAYER_BASE_URL", ""),
     passkeyRelayerApiKey: optional("PASSKEY_RELAYER_API_KEY", ""),
+    emailTransport: optional("EMAIL_TRANSPORT", "log"),
+    emailFrom: optional("EMAIL_FROM", "notifications@pactly.test"),
+    emailPublicBaseUrl: optional("EMAIL_PUBLIC_BASE_URL", "http://localhost:5173"),
+    emailWebhookUrl: optional("EMAIL_WEBHOOK_URL", ""),
+    emailWebhookSecret: optional("EMAIL_WEBHOOK_SECRET", ""),
   };
 }
 

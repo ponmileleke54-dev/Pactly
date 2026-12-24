@@ -9,6 +9,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 
 import { openDatabase, closeDatabase, type OpenDatabaseResult } from "../src/db/client.js";
+export type { OpenDatabaseResult };
 import { categories, type BalanceState } from "../src/db/schema.js";
 import { insertProviderProfile } from "../src/db/providerProfiles.js";
 import { insertBooking } from "../src/db/bookings.js";
@@ -181,4 +182,10 @@ export function fakeChainEvent(event: {
     eventType: event.eventType,
     amount: event.amount ?? "1000000",
   };
+}
+
+/** A Pactly JWT for a wallet, using the local auth challenge module. */
+export async function sessionJwt(walletAddress: string): Promise<string> {
+  const { issuePactlyJwt } = await import("../src/auth/challenge.js");
+  return issuePactlyJwt(walletAddress);
 }

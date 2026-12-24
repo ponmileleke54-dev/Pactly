@@ -416,3 +416,5 @@ export async function replaceFutureSlots(
     }
   });
 }
+
+export const weeklyPatternSlotsByProvider = listWeeklyPatternSlotsByProvider;
